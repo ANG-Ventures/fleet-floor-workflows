@@ -5,9 +5,9 @@ The post-step save is an upload over the house uplink. At 0.0-0.1 MB/s (2026-11-
 whose real steps had all passed. selftest.yml runs on GitHub-hosted runners only and is exempt.
 """
 
+import unittest
 from pathlib import Path
 
-import pytest
 import yaml
 
 WF = Path(__file__).resolve().parents[1] / ".github" / "workflows"
@@ -15,7 +15,7 @@ HOSTED_ONLY = {"selftest.yml"}
 GATE = "runner.environment == 'github-hosted'"
 
 
-def _setup_steps():
+def setup_steps():
     for path in sorted(WF.glob("*.yml")):
         if path.name in HOSTED_ONLY:
             continue
@@ -24,17 +24,22 @@ def _setup_steps():
             for step in job.get("steps") or []:
                 uses = step.get("uses", "")
                 if uses.startswith(("actions/setup-python@", "actions/setup-node@")):
-                    yield pytest.param(path.name, uses, step.get("with") or {}, id=f"{path.name}:{job_id}:{uses.split('@')[0]}")
+                    yield f"{path.name}:{job_id}:{uses.split('@')[0]}", uses, step.get("with") or {}
 
 
-@pytest.mark.parametrize("name,uses,with_", list(_setup_steps()))
-def test_cache_save_is_hosted_only(name, uses, with_):
-    cache = str(with_.get("cache", ""))
-    assert cache == "" or GATE in cache, f"{name}: {uses} cache={cache!r} saves from self-hosted runners"
-    if uses.startswith("actions/setup-node@"):
-        # setup-node v5 caches automatically when package.json names a packageManager, even with no `cache:`.
-        assert GATE in str(with_.get("package-manager-cache", "")), f"{name}: setup-node automatic cache not gated"
+class SelfHostedCacheSave(unittest.TestCase):
+    def test_steps_found(self):
+        self.assertGreaterEqual(len(list(setup_steps())), 8)
+
+    def test_cache_save_is_hosted_only(self):
+        for where, uses, with_ in setup_steps():
+            with self.subTest(where):
+                cache = str(with_.get("cache", ""))
+                self.assertTrue(cache == "" or GATE in cache, f"{where}: cache={cache!r} saves from self-hosted runners")
+                if uses.startswith("actions/setup-node@"):
+                    # setup-node v5 caches automatically when package.json names a packageManager, with no `cache:`.
+                    self.assertIn(GATE, str(with_.get("package-manager-cache", "")), f"{where}: automatic npm cache not gated")
 
 
-def test_steps_found():
-    assert len(list(_setup_steps())) >= 8
+if __name__ == "__main__":
+    unittest.main()
