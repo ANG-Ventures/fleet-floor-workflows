@@ -46,7 +46,10 @@ jobs:
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: ${{ inputs.node-version }}
-          cache: npm
+          # Hosted runners only (t_ce7d31a1): a self-hosted post-step cache save is an upload over the house
+          # uplink that can outlast the job timeout. package-manager-cache=false stops the automatic one too.
+          cache: ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
+          package-manager-cache: ${{ runner.environment == 'github-hosted' }}
           cache-dependency-path: |
             ${{ inputs.working-directory }}/package-lock.json
             ${{ inputs.working-directory }}/npm-shrinkwrap.json
