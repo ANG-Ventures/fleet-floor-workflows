@@ -73,6 +73,8 @@ jobs:
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: ${{ inputs.node-version }}
+          # No automatic npm cache save on self-hosted runners (t_ce7d31a1): it is an upload that can outlast the job.
+          package-manager-cache: ${{ runner.environment == 'github-hosted' }}
 
       - name: Detect and run
         env:

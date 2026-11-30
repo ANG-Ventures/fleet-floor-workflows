@@ -105,7 +105,10 @@ jobs:
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: ${{ inputs.python-version }}
-          cache: pip
+          # Hosted runners only (t_ce7d31a1, as sast.yml since t_c905afd6). On self-hosted runners the post-step
+          # save uploads the ~57 MB pip cache over the house uplink; at 0.0-0.1 MB/s it ran past the job timeout
+          # and cancelled green jobs. Those runners install from the local wheelhouse (PIP_FIND_LINKS) or PyPI.
+          cache: ${{ runner.environment == 'github-hosted' && 'pip' || '' }}
           cache-dependency-path: |
             ${{ inputs.working-directory }}/requirements*.txt
             ${{ inputs.working-directory }}/pyproject.toml
