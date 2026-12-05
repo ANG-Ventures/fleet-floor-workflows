@@ -122,7 +122,7 @@ call fails (fail open). ha-command-router's `changes` job + `if:` is the working
 
 ### Sharding JS tests (`js-ci.yml` input `shards`)
 
-`shards: N` (1-16, default 1) splits the test run into N parallel jobs named `ci (1/N)` ... `ci (N/N)`.
+`shards: N` (1-32, default 1) splits the test run into N parallel jobs named `ci (1/N)` ... `ci (N/N)`.
 Each job runs node's built-in `--test-shard=i/N`, which partitions the test files, so together the
 shards run the whole suite. With a package.json test script the flag is passed through as
 `npm test -- --test-shard=i/N`, so a custom runner (claude-bpx `scripts/run-tests.js`) has to accept
@@ -143,7 +143,7 @@ update that requirement in the same caller PR.
 
 ### Sharding Python tests (`python-ci.yml` input `shards`)
 
-Same contract as js-ci's `shards`: `shards: N` (1-16, default 1) runs the pytest step as N jobs named
+Same contract as js-ci's `shards`: `shards: N` (1-32, default 1) runs the pytest step as N jobs named
 `ci (1/N)` ... `ci (N/N)`. Each job collects the whole suite as before and keeps every N-th collected
 test (an inline plugin over pytest's collection order, no new dependency), so the shards together run
 every test exactly once. A shard that ends up with no tests is red (pytest exit 5). It composes with

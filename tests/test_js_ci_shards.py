@@ -43,7 +43,7 @@ class JsShardsContract(unittest.TestCase):
         self.assertEqual(job["strategy"]["fail-fast"], "false")
         start = expr.index("fromJSON('") + len("fromJSON('")
         table = __import__("json").loads(expr[start:expr.index("')", start)])
-        self.assertEqual(sorted(table, key=int), [str(n) for n in range(1, 17)])
+        self.assertEqual(sorted(table, key=int), [str(n) for n in range(1, 33)])
         for n, shards in table.items():
             self.assertEqual(shards, list(range(1, int(n) + 1)), n)
 
