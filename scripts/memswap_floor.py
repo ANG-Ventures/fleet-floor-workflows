@@ -43,7 +43,7 @@ MAX_BYTES = 2_000_000
 _Q = "[\"'`]"
 _SEP = r"(?:=|" + _Q + r"?\s*,\s*|[ \t]+(?:\\\n[ \t]*)?)"
 _VAL = r"(\"[^\"\n]*\"|'[^'\n]*'|`[^`\n]*`|[^\s\"'`,;)\]}]+(?:\})?)"
-LAUNCH_RE = re.compile(r"(?<![\w.-])(?:docker|podman|nerdctl)(?:" + _Q + r"\s*,\s*" + _Q + r"|[ \t]+)"
+LAUNCH_RE = re.compile(r"(?<![\w.-])(?:docker|podman|nerdctl)(?:" + _Q + r"\s*,\s*\[?\s*" + _Q + r"|[ \t]+)"
                        r"(?:container(?:" + _Q + r"\s*,\s*" + _Q + r"|[ \t]+))?(?:run|create)(?![\w-])")
 MEM_RE = re.compile(r"(?<![\w-])--memory(?![\w-])" + _SEP + _VAL)
 SHORT_M_RE = re.compile(r"(?<![\w-])-m(?![\w-])" + _SEP + _VAL)
@@ -182,20 +182,17 @@ def scan_text(text, window=30, ext=""):
         mems.append((line_of(code, m.start()), "limit", m.group(1), "mem_limit"))
     for m in SWAPLIMIT_RE.finditer(code):
         swaps.append((line_of(code, m.start()), "limit", m.group(1)))
-    out, used, paired = [], set(), set()
-    # pass 1: every cap takes the nearest free swap of EQUAL value, so a correct launch is never robbed by a
-    # neighbour; pass 2 reports the rest against the nearest free swap (unequal) or none (missing).
-    for j, (ln, kind, raw, flag) in enumerate(sorted(mems)):
-        eq = sorted((abs(sl - ln), i) for i, (sl, sk, sraw) in enumerate(swaps)
-                    if sk == kind and i not in used and abs(sl - ln) <= window and norm(sraw) == norm(raw))
-        if eq:
-            used.add(eq[0][1])
-            paired.add(j)
-    for j, (ln, kind, raw, flag) in enumerate(sorted(mems)):
-        if j in paired:
-            continue
-        cand = [(abs(sl - ln), i) for i, (sl, sk, _) in enumerate(swaps)
-                if sk == kind and i not in used and abs(sl - ln) <= window]
+    # a swap cap belongs to the NEAREST memory cap of its kind (ties: the one above it), so a correct launch or
+    # compose service never lends its swap to a neighbour that has none.
+    mems.sort()
+    owned = {k: [] for k in range(len(mems))}
+    for i, (sl, sk, _) in enumerate(swaps):
+        ranked = sorted((abs(sl - ml), ml > sl, k) for k, (ml, mk, _, _) in enumerate(mems) if mk == sk)
+        if ranked and ranked[0][0] <= window:
+            owned[ranked[0][2]].append(i)
+    out = []
+    for k, (ln, kind, raw, flag) in enumerate(mems):
+        cand = owned[k]
         swap_flag, swap_name = ("--memory-swap", "--memory-swap") if kind == "flag" else \
             ("memswap_limit", "memswap_limit")
         fix = ("set %s equal to %s (%s %s): equal means the container gets no swap, so its cap is a hard RAM "
@@ -205,8 +202,9 @@ def scan_text(text, window=30, ext=""):
             out.append((ln, "memswap_missing", "%s %s with no %s within %d lines: %s"
                         % (flag, raw.strip(), swap_name, window, fix)))
             continue
-        i = sorted(cand)[0][1]
-        used.add(i)
+        if any(norm(swaps[i][2]) == norm(raw) for i in cand):
+            continue
+        i = min(cand, key=lambda i: abs(swaps[i][0] - ln))
         sraw = swaps[i][2].strip()
         why = "unlimited swap" if norm(sraw) == ("expr", "-1") else "swap may exceed the cap"
         out.append((ln, "memswap_unequal", "%s %s but %s %s (line %d, %s): %s"

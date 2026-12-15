@@ -61,6 +61,14 @@ jobs:
     with:
       runner: __RUNNER__
 
+  # t_8e93cc50: a memory-capped container must not swap (--memory-swap equal to --memory). Tree scan like
+  # ne_pair_floor: skips `edited`, runs on push:main as the backstop.
+  memswap_floor:
+    if: github.event.action != 'edited'
+    uses: ANG-Ventures/fleet-floor-workflows/.github/workflows/memswap-floor.yml@__FLOOR_SHA__
+    with:
+      runner: __RUNNER__
+
   # Private repos that adopted hosted-runner-lint: uncomment (and delete hosted-runner-lint.yml).
   # hosted_runner_lint:
   #   if: github.event.action != 'edited'

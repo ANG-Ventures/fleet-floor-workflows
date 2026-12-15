@@ -1,0 +1,9 @@
+services:
+  app:
+    image: app:1
+    mem_limit: 1g
+    memswap_limit: 1g
+  worker:
+    image: worker:1
+    mem_limit: ${WORKER_MEM:-2g}
+    memswap_limit: ${WORKER_MEM:-2g}
