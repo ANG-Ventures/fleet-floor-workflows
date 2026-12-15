@@ -130,6 +130,50 @@ class Shapes(unittest.TestCase):
         self.assertEqual(checks('spawn("docker", ["run", "-m", mem, "--memory-swap", mem, "img"]);\n', ".js"), [])
 
 
+class PrismRound1(unittest.TestCase):
+    """fleet-floor-workflows#50 Prism round 1 repros (each was a false GREEN)."""
+
+    def test_defaults_and_case_are_kept(self):  # 91cf0c4b5cf1 / 63ef699f1db3
+        self.assertEqual(checks('docker run --memory "${MEM:-1g}" --memory-swap "${MEM:-2g}" img\n'),
+                         ["memswap_unequal"])
+        self.assertEqual(checks('docker run --memory "$MEM" --memory-swap "$mem" img\n'), ["memswap_unequal"])
+        self.assertEqual(checks('docker run --memory "${MEM:-1g}" --memory-swap "${MEM:-1g}" img\n'), [])
+
+    def test_whole_values_compared(self):  # 34521e7c174f / b2028ba2a406
+        self.assertEqual(checks('c.containers.run(img, mem_limit=cfg["ram"], memswap_limit=cfg["swap"])\n', ".py"),
+                         ["memswap_unequal"])
+        self.assertEqual(checks('subprocess.run(["docker", "run", f"--memory={n}m", f"--memory-swap={n}g", "i"])\n',
+                                ".py"), ["memswap_unequal"])
+        self.assertEqual(checks('subprocess.run(["docker", "run", f"--memory={n}m", f"--memory-swap={n}m", "i"])\n',
+                                ".py"), [])
+
+    def test_two_launches_on_one_line(self):  # 111f6d8842ba
+        self.assertEqual(checks("docker run --memory 1g --memory-swap 1g app && "
+                                "docker run --memory 2g --memory-swap 2g worker\n"), [])
+        self.assertEqual(checks("docker run --memory 1g --memory-swap 1g app && docker run --memory 2g worker\n"),
+                         ["memswap_missing"])
+
+    def test_last_flag_wins(self):  # 74897aed4d73 / ba6fe95ad126
+        self.assertEqual(checks("docker run --memory 1g --memory-swap 1g --memory-swap 2g app\n"),
+                         ["memswap_unequal"])
+        self.assertEqual(checks("docker run --memory 1g --memory-swap 1g --memory-swap=-1 alpine\n"),
+                         ["memswap_unequal"])
+
+    def test_update_does_not_lend_its_swap(self):  # 146d4358ceca
+        self.assertEqual(checks("docker run --memory 1g img\ndocker update --memory-swap 1g other\n"),
+                         ["memswap_missing"])
+
+    def test_symlinked_allowlist_is_refused_unread(self):  # b9671379a5d4 / 699d34fb4a9d
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as out:
+            secret = Path(out, "note")
+            secret.write_text("private runner note\n")
+            Path(d, msf.ALLOW_FILE).symlink_to(secret)
+            r = run_embedded(d)
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn("is a symlink", r.stdout)
+            self.assertNotIn("private runner note", r.stdout)
+
+
 class Allowlist(unittest.TestCase):
     def test_allowlist_needs_a_reason_and_reports_stale(self):
         with tempfile.TemporaryDirectory() as d:

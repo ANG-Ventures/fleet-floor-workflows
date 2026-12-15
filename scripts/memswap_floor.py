@@ -42,9 +42,10 @@ MAX_BYTES = 2_000_000
 
 _Q = "[\"'`]"
 _SEP = r"(?:=|" + _Q + r"?\s*,\s*|[ \t]+(?:\\\n[ \t]*)?)"
-_VAL = r"(\"[^\"\n]*\"|'[^'\n]*'|`[^`\n]*`|[^\s\"'`,;)\]}]+(?:\})?)"
+# a value: one quoted string, or a bare run that keeps whole `[...]` / `{...}` groups (cfg["ram"], {n}m, ${MEM:-1g})
+_VAL = r"(\"[^\"\n]*\"|'[^'\n]*'|`[^`\n]*`|(?:[^\s\"'`,;()\[\]{}]|\[[^\]\n]*\]|\{[^}\n]*\})+)"
 LAUNCH_RE = re.compile(r"(?<![\w.-])(?:docker|podman|nerdctl)(?:" + _Q + r"\s*,\s*\[?\s*" + _Q + r"|[ \t]+)"
-                       r"(?:container(?:" + _Q + r"\s*,\s*" + _Q + r"|[ \t]+))?(?:run|create)(?![\w-])")
+                       r"(?:container(?:" + _Q + r"\s*,\s*" + _Q + r"|[ \t]+))?(run|create|update)(?![\w-])")
 MEM_RE = re.compile(r"(?<![\w-])--memory(?![\w-])" + _SEP + _VAL)
 SHORT_M_RE = re.compile(r"(?<![\w-])-m(?![\w-])" + _SEP + _VAL)
 SWAP_RE = re.compile(r"(?<![\w-])--memory-swap(?![\w-])" + _SEP + _VAL)
@@ -138,11 +139,14 @@ def strip_comments(text, ext=""):
 
 
 def norm(v):
-    """-> comparable key: ("size", bytes) for a literal size, else ("expr", text sans quotes/${}/{})."""
-    s = v.strip().strip("\"'`").strip().lower()
-    s = re.sub(r"^\$\{([^}:]*)(?::?-[^}]*)?\}$", r"\1", s)  # ${MEM} / ${MEM:-1g} -> mem
-    s = s.lstrip("$").strip("{}").strip()
-    m = SIZE_RE.match(s)
+    """-> comparable key: ("size", bytes) for a literal size, else ("expr", the text). Only one layer of quotes is
+    dropped and `${NAME}` is read as `$NAME`; case and `${NAME:-default}` defaults are kept, so `${MEM:-1g}` and
+    `${MEM:-2g}` stay different."""
+    s = v.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'`":
+        s = s[1:-1].strip()
+    s = re.sub(r"^\$\{(\w+)\}$", r"$\1", s)
+    m = SIZE_RE.match(s.lower())
     if m:
         return ("size", int(float(m.group(1)) * UNIT[m.group(2)]))
     return ("expr", s)
@@ -159,57 +163,79 @@ def _size_like(v):
     return re.match(r"^\d+(?:\.\d+)?\s*[kmgt]i?b?$", s) is not None or "mem" in s
 
 
+def _report(out, ln, kind, flag, raw, swap, window):
+    swap_name = "--memory-swap" if kind == "flag" else "memswap_limit"
+    fix = ("set %s equal to %s (%s %s): equal means the container gets no swap, so its cap is a hard RAM "
+           "cap and one runaway task cannot fill the host's shared swap (t_98d73625: --memory 16g alone let "
+           "each CyberGym sandbox add 16 GiB of swap on ci-box)" % (swap_name, flag, swap_name, raw.strip()))
+    if swap is None:
+        out.append((ln, "memswap_missing", "%s %s with no %s %s: %s" % (
+            flag, raw.strip(), swap_name, "in the same launch" if kind == "flag" else "within %d lines" % window,
+            fix)))
+        return
+    sln, sraw = swap[0], swap[1].strip()
+    if norm(sraw) == norm(raw):
+        return
+    why = "unlimited swap" if norm(sraw) == ("expr", "-1") else "swap may exceed the cap"
+    out.append((ln, "memswap_unequal", "%s %s but %s %s (line %d, %s): %s"
+                % (flag, raw.strip(), swap_name, sraw, sln, why, fix)))
+
+
 def scan_text(text, window=30, ext=""):
     """Pure. -> list of (line, check, detail) for one file's text (ext picks the comment syntax)."""
     code = strip_comments(text, ext)
     if "mem" not in code and "-m" not in code:
         return []
-    launches = [line_of(code, m.start()) for m in LAUNCH_RE.finditer(code)]
-    mems, swaps = [], []  # (line, kind, raw value)
-    if launches:
-        near = lambda ln: any(abs(ln - l) <= window for l in launches)  # noqa: E731
-        for m in MEM_RE.finditer(code):
-            ln = line_of(code, m.start())
-            if near(ln):
-                mems.append((ln, "flag", m.group(1), "--memory"))
-        for m in SHORT_M_RE.finditer(code):
-            ln = line_of(code, m.start())
-            if near(ln) and _size_like(m.group(1)):
-                mems.append((ln, "flag", m.group(1), "-m"))
-        for m in SWAP_RE.finditer(code):
-            swaps.append((line_of(code, m.start()), "flag", m.group(1)))
-    for m in MEMLIMIT_RE.finditer(code):
-        mems.append((line_of(code, m.start()), "limit", m.group(1), "mem_limit"))
-    for m in SWAPLIMIT_RE.finditer(code):
-        swaps.append((line_of(code, m.start()), "limit", m.group(1)))
-    # a swap cap belongs to the NEAREST memory cap of its kind (ties: the one above it), so a correct launch or
-    # compose service never lends its swap to a neighbour that has none.
-    mems.sort()
-    owned = {k: [] for k in range(len(mems))}
-    for i, (sl, sk, _) in enumerate(swaps):
-        ranked = sorted((abs(sl - ml), ml > sl, k) for k, (ml, mk, _, _) in enumerate(mems) if mk == sk)
-        if ranked and ranked[0][0] <= window:
-            owned[ranked[0][2]].append(i)
     out = []
-    for k, (ln, kind, raw, flag) in enumerate(mems):
+    # flags: each belongs to the launch (`docker run|create|update`) nearest BEFORE it (else the next one after it,
+    # for an argv list built before the launcher), within `window` lines. Docker reads the LAST occurrence of a
+    # flag, so each run/create compares its last memory cap with its last swap cap. `update` launches only own
+    # flags (an update's --memory-swap never lends itself to a neighbouring run).
+    markers = [(m.start(), line_of(code, m.start()), m.group(1)) for m in LAUNCH_RE.finditer(code)]
+    if markers:
+        groups = {}
+
+        def owner(pos, ln):
+            before = [k for k, (mp, ml, _) in enumerate(markers) if mp <= pos and ln - ml <= window]
+            if before:
+                return before[-1]
+            after = [k for k, (mp, ml, _) in enumerate(markers) if mp > pos and ml - ln <= window]
+            return after[0] if after else None
+
+        def add(m, slot, flag):
+            ln = line_of(code, m.start())
+            k = owner(m.start(), ln)
+            if k is not None:
+                groups.setdefault(k, {"mem": [], "swap": []})[slot].append((m.start(), ln, m.group(1), flag))
+
+        for m in MEM_RE.finditer(code):
+            add(m, "mem", "--memory")
+        for m in SHORT_M_RE.finditer(code):
+            if _size_like(m.group(1)):
+                add(m, "mem", "-m")
+        for m in SWAP_RE.finditer(code):
+            add(m, "swap", "--memory-swap")
+        for k in sorted(groups):
+            g = groups[k]
+            if markers[k][2] == "update" or not g["mem"]:
+                continue
+            _, ln, raw, flag = max(g["mem"])
+            swap = max(g["swap"])[1:3] if g["swap"] else None
+            _report(out, ln, "flag", flag, raw, swap, window)
+    # compose / docker-py: a memswap_limit belongs to the NEAREST mem_limit (ties: the one above it).
+    mems = [(line_of(code, m.start()), m.group(1)) for m in MEMLIMIT_RE.finditer(code)]
+    swaps = [(line_of(code, m.start()), m.group(1)) for m in SWAPLIMIT_RE.finditer(code)]
+    owned = {k: [] for k in range(len(mems))}
+    for sl, sraw in swaps:
+        ranked = sorted((abs(sl - ml), ml > sl, k) for k, (ml, _) in enumerate(mems))
+        if ranked and ranked[0][0] <= window:
+            owned[ranked[0][2]].append((sl, sraw))
+    for k, (ln, raw) in enumerate(mems):
         cand = owned[k]
-        swap_flag, swap_name = ("--memory-swap", "--memory-swap") if kind == "flag" else \
-            ("memswap_limit", "memswap_limit")
-        fix = ("set %s equal to %s (%s %s): equal means the container gets no swap, so its cap is a hard RAM "
-               "cap and one runaway task cannot fill the host's shared swap (t_98d73625: --memory 16g alone let "
-               "each CyberGym sandbox add 16 GiB of swap on ci-box)" % (swap_flag, flag, swap_name, raw.strip()))
-        if not cand:
-            out.append((ln, "memswap_missing", "%s %s with no %s within %d lines: %s"
-                        % (flag, raw.strip(), swap_name, window, fix)))
-            continue
-        if any(norm(swaps[i][2]) == norm(raw) for i in cand):
-            continue
-        i = min(cand, key=lambda i: abs(swaps[i][0] - ln))
-        sraw = swaps[i][2].strip()
-        why = "unlimited swap" if norm(sraw) == ("expr", "-1") else "swap may exceed the cap"
-        out.append((ln, "memswap_unequal", "%s %s but %s %s (line %d, %s): %s"
-                    % (flag, raw.strip(), swap_name, sraw, swaps[i][0], why, fix)))
-    return out
+        eq = [c for c in cand if norm(c[1]) == norm(raw)]
+        _report(out, ln, "limit", "mem_limit", raw, (eq or sorted(cand, key=lambda c: abs(c[0] - ln)) or [None])[0],
+                window)
+    return sorted(out)
 
 
 def is_candidate(path, name):
@@ -276,7 +302,9 @@ def main(argv=None):
     root = os.path.abspath(a.root)
     entries, bad = [], []
     af = os.path.join(root, ALLOW_FILE)
-    if os.path.isfile(af):
+    if os.path.islink(af):  # never read (and echo) a file outside the checkout through the allowlist
+        bad.append("%s is a symlink: commit the allowlist as a regular file" % ALLOW_FILE)
+    elif os.path.isfile(af):
         with open(af, encoding="utf-8") as f:
             e, b = parse_allow(f.read(), ALLOW_FILE)
         entries += e
