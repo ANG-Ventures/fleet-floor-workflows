@@ -103,6 +103,7 @@ where the most code changes (Prism 7782a5f9dbf6, t_0e51de69, t_5df3de69).
 | Floor | Caller filter | Why |
 |---|---|---|
 | `ne-pair-floor.yml` | **none**, either event | security lint; the scanner opens only `.sh .bash .zsh .py .js .mjs .cjs .ts .tsx .yml .yaml .plist .service .env*` and extension-less shebang scripts itself, and a full-tree run takes ~25 s on hermes-home |
+| `memswap-floor.yml` | **none**, either event | the scanner opens only `.sh .bash .zsh .py .js .mjs .cjs .ts .tsx .yml .yaml .service .mk`, Makefiles and extension-less shebang scripts itself; a full-tree run takes ~25 s on hermes-home |
 | `override-lint.yml` | **none** | the lint itself skips everything but ADDED lines in non-test files with a code extension (`.py .sh .bash .js .mjs .cjs .ts .tsx .go .rb .pl`) or none, so a docs-only PR finds no hits and passes in seconds |
 | `js-ci.yml`, `python-ci.yml`, `test-ci.yml` | PR: **none**. push:main: `paths-ignore` docs | a skipped PR test gate reports nothing; a `<working-directory>/**` filter skips a big PR whose package files sort late |
 | `secret-scan.yml`, `sast.yml` | **none: whole tree** | a secret or a vulnerable pattern can land in any path; `sast` also lints every workflow file |
@@ -311,6 +312,21 @@ ANG-Ventures Oct 1-16 2026 Actions GROSS $2,730.90 against NET $296.36, mostly u
 Scanner source: `scripts/hosted_runner_lint.py` (a copy of hermes-home `scripts/lints/hosted-runner-lint.py`),
 embedded in the workflow byte-for-byte. Caller: [`templates/hosted-runner-lint.yml`](templates/hosted-runner-lint.yml).
 Contract: `tests/test_hosted_runner_lint.py`.
+
+### memswap floor (`memswap-floor.yml`, job `memswap_floor`)
+
+Card t_8e93cc50 (incident t_98d73625: CyberGym sandboxes ran `docker run --memory 16g` with no `--memory-swap`, so
+each could add another 16 GiB of swap on ci-box's shared 16 GiB). A memory cap FAILs unless a swap cap EQUAL to it
+sits within ±30 lines: `--memory X` / `--memory=X` / `-m X` in a `docker|podman|nerdctl run|create` argv (shell,
+Python/JS list argv, f-strings) needs `--memory-swap X`; `mem_limit: X` (compose) or `mem_limit=X` (docker-py) needs
+`memswap_limit: X`. `memswap_missing` = no swap cap, `memswap_unequal` = another value or `-1`. Sizes compare by
+value (`1g` == `1024m`), anything else by text with quotes and `${}` stripped, so one constant feeding both flags
+passes. `-m` counts only with a unit or a name holding `mem` (`curl -m 8`, `install -m 0750`, `python -m x` do not).
+Equal means no swap: the cap is a hard RAM cap and the kernel OOM-kills inside the container. Full-tree scan.
+Opt-outs: `.memswap-floor-allow` at the repo root, `<path-glob> <check|*> <reason>` per line (no reason = FAIL,
+unused entry = WARN). Scanner source: `scripts/memswap_floor.py`, embedded in the workflow byte-for-byte. Caller:
+the `memswap_floor` job in [`templates/floors.yml`](templates/floors.yml). Contract + red/green cases:
+`tests/test_memswap_floor.py`.
 
 ### NE-pair floor (`ne-pair-floor.yml`, job `ne_pair_floor`)
 

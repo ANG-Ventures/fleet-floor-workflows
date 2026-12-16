@@ -19,6 +19,7 @@ JOBS = {
     "override_lint": "override-lint.yml",
     "regression_test_lint": "regression-test-lint.yml",
     "ne_pair_floor": "ne-pair-floor.yml",
+    "memswap_floor": "memswap-floor.yml",
 }
 
 
@@ -48,6 +49,7 @@ class FloorsCaller(unittest.TestCase):
     def test_edited_runs_only_body_readers(self):
         jobs = load()["jobs"]
         self.assertEqual(jobs["ne_pair_floor"]["if"], "github.event.action != 'edited'")
+        self.assertEqual(jobs["memswap_floor"]["if"], "github.event.action != 'edited'")
         for job in ("override_lint", "regression_test_lint"):
             self.assertEqual(jobs[job]["if"], "github.event_name == 'pull_request'", job)
 

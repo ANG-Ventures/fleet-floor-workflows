@@ -303,6 +303,16 @@ jobs:
       path: ne-pair-sample/good
       concurrency-suffix: selftest
 
+  # --- memswap floor (memswap-floor.yml, t_8e93cc50): a --memory / mem_limit cap needs --memory-swap /
+  # memswap_limit equal to it. The red/green contract (every violation shape RED on memswap-sample-redteam/, the
+  # embedded scanner == scripts/memswap_floor.py) runs in timeout_contract (tests/test_memswap_floor.py); this
+  # proves the reusable workflow itself runs GREEN on a real runner over the clean sample.
+  memswap_floor:
+    uses: ./.github/workflows/memswap-floor.yml
+    with:
+      path: memswap-sample/good
+      concurrency-suffix: selftest
+
   # --- hosted runner lint (hosted-runner-lint.yml, t_a8dc95de): a PRIVATE repo never resolves to a metered
   # GitHub-hosted label. The red/green contract (embedded scanner == scripts/hosted_runner_lint.py, planted
   # ubuntu-latest RED, public skipped) runs in timeout_contract (tests/test_hosted_runner_lint.py); this proves
