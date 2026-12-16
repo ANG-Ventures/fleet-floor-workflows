@@ -188,6 +188,21 @@ class PrismRound2(unittest.TestCase):
         self.assertEqual(checks(src, ".yaml"), ["memswap_missing"])
 
 
+class PrismRound3(unittest.TestCase):
+    def test_called_prefixed_and_formatted_values(self):  # 4ad2f48676e5
+        for mem, swap in (('f"{ram}g"', 'f"{swap}g"'), ("str(ram)", "str(swap)")):
+            self.assertEqual(checks('run(["docker", "run", "--memory", %s, "--memory-swap", %s, "i"])\n' % (mem, swap),
+                                    ".py"), ["memswap_unequal"], mem)
+            self.assertEqual(checks('run(["docker", "run", "--memory", %s, "--memory-swap", %s, "i"])\n' % (mem, mem),
+                                    ".py"), [], mem)
+        self.assertEqual(checks('run(["docker", "run", "--memory=%s" % ram, "--memory-swap=%s" % swap, "i"])\n', ".py"),
+                         ["memswap_unequal"])
+        self.assertEqual(checks('run(["docker", "run", "--memory=%s" % ram, "--memory-swap=%s" % ram, "i"])\n', ".py"), [])
+        self.assertEqual(checks('run(["docker", "run", "-m", f"{mem}g", "i"])\n', ".py"), ["memswap_missing"])
+        self.assertEqual(checks('c.containers.run(i, mem_limit=str(a), memswap_limit=str(b))\n', ".py"),
+                         ["memswap_unequal"])
+
+
 class Allowlist(unittest.TestCase):
     def test_allowlist_needs_a_reason_and_reports_stale(self):
         with tempfile.TemporaryDirectory() as d:

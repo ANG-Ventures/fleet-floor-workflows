@@ -102,9 +102,13 @@ jobs:
 
           _Q = "[\"'`]"
           _SEP = r"(?:=|" + _Q + r"?\s*,\s*|[ \t]+(?:\\\n[ \t]*)?)"
-          # a value: one quoted string, or a bare run that keeps whole `[...]` / `{...}` / `$(...)` groups (cfg["ram"], {n}m,
-          # ${MEM:-1g}, $(ram_limit))
-          _VAL = r"(\"[^\"\n]*\"|'[^'\n]*'|`[^`\n]*`|(?:\$\([^)\n]*\)|[^\s\"'`,;()\[\]{}]|\[[^\]\n]*\]|\{[^}\n]*\})+)"
+          # a value: one quoted string, or a bare run that keeps whole `[...]` / `{...}` / `(...)` / `$(...)` groups and a
+          # prefixed string (cfg["ram"], {n}m, ${MEM:-1g}, $(ram_limit), str(ram), f"{ram}g"); a value inside a %-formatted
+          # flag string keeps its operand (`"--memory=%s" % ram` -> `%s" % ram`), so two different operands never compare equal.
+          _BARE = r"(?:\$\([^)\n]*\)|[^\s\"'`,;()\[\]{}]|\[[^\]\n]*\]|\{[^}\n]*\}|\([^)\n]*\))+"
+          _PREFIXED = r"[A-Za-z]{1,2}(?:\"[^\"\n]*\"|'[^'\n]*')"
+          _PCT = r"(?:[\"']\s*%\s*(?:\([^)\n]*\)|[\w.]+(?:\[[^\]\n]*\]|\([^)\n]*\))?))?"
+          _VAL = r"(\"[^\"\n]*\"|'[^'\n]*'|`[^`\n]*`|" + _PREFIXED + r"|" + _BARE + _PCT + r")"
           LAUNCH_RE = re.compile(r"(?<![\w.-])(?:docker|podman|nerdctl)(?:" + _Q + r"\s*,\s*\[?\s*" + _Q + r"|[ \t]+)"
                                  r"(?:container(?:" + _Q + r"\s*,\s*" + _Q + r"|[ \t]+))?(run|create|update)(?![\w-])")
           MEM_RE = re.compile(r"(?<![\w-])--memory(?![\w-])" + _SEP + _VAL)
