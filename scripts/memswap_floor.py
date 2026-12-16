@@ -42,8 +42,9 @@ MAX_BYTES = 2_000_000
 
 _Q = "[\"'`]"
 _SEP = r"(?:=|" + _Q + r"?\s*,\s*|[ \t]+(?:\\\n[ \t]*)?)"
-# a value: one quoted string, or a bare run that keeps whole `[...]` / `{...}` groups (cfg["ram"], {n}m, ${MEM:-1g})
-_VAL = r"(\"[^\"\n]*\"|'[^'\n]*'|`[^`\n]*`|(?:[^\s\"'`,;()\[\]{}]|\[[^\]\n]*\]|\{[^}\n]*\})+)"
+# a value: one quoted string, or a bare run that keeps whole `[...]` / `{...}` / `$(...)` groups (cfg["ram"], {n}m,
+# ${MEM:-1g}, $(ram_limit))
+_VAL = r"(\"[^\"\n]*\"|'[^'\n]*'|`[^`\n]*`|(?:\$\([^)\n]*\)|[^\s\"'`,;()\[\]{}]|\[[^\]\n]*\]|\{[^}\n]*\})+)"
 LAUNCH_RE = re.compile(r"(?<![\w.-])(?:docker|podman|nerdctl)(?:" + _Q + r"\s*,\s*\[?\s*" + _Q + r"|[ \t]+)"
                        r"(?:container(?:" + _Q + r"\s*,\s*" + _Q + r"|[ \t]+))?(run|create|update)(?![\w-])")
 MEM_RE = re.compile(r"(?<![\w-])--memory(?![\w-])" + _SEP + _VAL)
@@ -222,12 +223,26 @@ def scan_text(text, window=30, ext=""):
             _, ln, raw, flag = max(g["mem"])
             swap = max(g["swap"])[1:3] if g["swap"] else None
             _report(out, ln, "flag", flag, raw, swap, window)
-    # compose / docker-py: a memswap_limit belongs to the NEAREST mem_limit (ties: the one above it).
+    # compose / docker-py: a memswap_limit belongs to the NEAREST mem_limit (ties: the one above it); in YAML only a
+    # mem_limit of the SAME mapping (same indent, no shallower key between them) can own it.
+    lines = code.split("\n")
     mems = [(line_of(code, m.start()), m.group(1)) for m in MEMLIMIT_RE.finditer(code)]
     swaps = [(line_of(code, m.start()), m.group(1)) for m in SWAPLIMIT_RE.finditer(code)]
+    yaml_like = ext in (".yml", ".yaml")
+
+    def indent(ln):
+        l = lines[ln - 1]
+        return len(l) - len(l.lstrip())
+
+    def same_mapping(a, b):
+        lo, hi = min(a, b), max(a, b)
+        ind = indent(a)
+        return indent(b) == ind and all(not lines[i - 1].strip() or indent(i) >= ind for i in range(lo, hi + 1))
+
     owned = {k: [] for k in range(len(mems))}
     for sl, sraw in swaps:
-        ranked = sorted((abs(sl - ml), ml > sl, k) for k, (ml, _) in enumerate(mems))
+        ranked = sorted((abs(sl - ml), ml > sl, k) for k, (ml, _) in enumerate(mems)
+                        if not yaml_like or same_mapping(ml, sl))
         if ranked and ranked[0][0] <= window:
             owned[ranked[0][2]].append((sl, sraw))
     for k, (ln, raw) in enumerate(mems):

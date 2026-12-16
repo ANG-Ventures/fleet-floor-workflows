@@ -174,6 +174,20 @@ class PrismRound1(unittest.TestCase):
             self.assertNotIn("private runner note", r.stdout)
 
 
+class PrismRound2(unittest.TestCase):
+    def test_command_substitutions_compared_whole(self):  # b2028ba2a406 (round 2)
+        self.assertEqual(checks("docker run --memory=$(ram_limit) --memory-swap=$(swap_limit) app\n"),
+                         ["memswap_unequal"])
+        self.assertEqual(checks("docker run --memory=$(ram_limit) --memory-swap=$(ram_limit) app\n"), [])
+
+    def test_compose_pairs_within_one_service(self):  # 43fac774fb4e
+        src = ('services:\n  a:\n    mem_limit: 1g\n    image: alpine\n    command: ["true"]\n    memswap_limit: 1g\n'
+               '  b:\n    mem_limit: 2g\n    memswap_limit: 2g\n    image: alpine\n')
+        self.assertEqual(checks(src, ".yaml"), [])
+        src = 'services:\n  a:\n    mem_limit: 1g\n  b:\n    image: x\n    memswap_limit: 1g\n'
+        self.assertEqual(checks(src, ".yaml"), ["memswap_missing"])
+
+
 class Allowlist(unittest.TestCase):
     def test_allowlist_needs_a_reason_and_reports_stale(self):
         with tempfile.TemporaryDirectory() as d:
