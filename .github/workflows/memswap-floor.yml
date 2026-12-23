@@ -377,10 +377,14 @@ jobs:
 
 
           def iter_files(root, only=None):
-              """only: relative paths to look at (deleted ones are skipped); None = the whole tree. Same file filters."""
+              """only: relative paths to look at (deleted ones are skipped); None = the whole tree. Same file filters, and like
+              os.walk no symlinked directory is followed (a deleted path can still open through one)."""
+              real = os.path.realpath(root)
               dirs = _walk(root) if only is None else [
                   (os.path.join(root, os.path.dirname(r)), [os.path.basename(r)]) for r in sorted(only)
-                  if not PRUNE & set(r.split("/")[:-1]) and os.path.isfile(os.path.join(root, r))]
+                  if not PRUNE & set(r.split("/")[:-1]) and os.path.isfile(os.path.join(root, r))
+                  and os.path.realpath(os.path.join(root, os.path.dirname(r))) == os.path.normpath(
+                      os.path.join(real, os.path.dirname(r)))]
               for dirpath, filenames in dirs:
                   for fn in filenames:
                       p = os.path.join(dirpath, fn)

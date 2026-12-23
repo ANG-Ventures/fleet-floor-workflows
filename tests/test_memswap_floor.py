@@ -306,6 +306,17 @@ class ChangedOnly(unittest.TestCase):
         full, scoped = self.both(self.pr(change))
         self.assertEqual((full.returncode, scoped.returncode), (0, 0), scoped.stdout + scoped.stderr)
 
+    def test_directory_replaced_by_a_symlink_is_not_followed(self):  # Prism d7ae2585e3ad
+        self.write({"scripts/run.sh": "true\n", "vendor/run.sh": self.BAD})
+        self.commit("base 2")
+
+        def change():
+            shutil.rmtree(self.d / "scripts")
+            (self.d / "scripts").symlink_to("vendor")
+        full, scoped = self.both(self.pr(change))
+        self.assertEqual((full.returncode, scoped.returncode), (0, 0), scoped.stdout + scoped.stderr)
+        self.assertIn("changed files only", scoped.stdout)
+
     def test_a_fault_main_brought_in_is_not_the_prs(self):
         full, scoped = self.both(self.pr(lambda: self.write({"edited.sh": "false\n"}), {"keep.sh": self.BAD}))
         self.assertEqual((full.returncode, scoped.returncode), (1, 0), scoped.stdout + scoped.stderr)
