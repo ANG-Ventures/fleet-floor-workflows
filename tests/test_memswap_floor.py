@@ -5,6 +5,7 @@ the red-team fixtures, and pins the embedded copy byte-identical to scripts/mems
 """
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -217,6 +218,153 @@ class Allowlist(unittest.TestCase):
             r = run_embedded(d)
             self.assertEqual(r.returncode, 1, r.stdout)
             self.assertIn("allowlist_bad", r.stdout)
+
+
+class ChangedOnly(unittest.TestCase):
+    """--pr-head (t_1f18577e): on a PR merge commit, scan only what the PR adds or changes."""
+
+    BAD = "docker run --memory 1g img\n"
+    FAULTS = {"new.sh": BAD, "edited.sh": BAD, "dir with space/a b.yaml": "services:\n  a:\n    mem_limit: 1g\n",
+              "sandbox.py": 'run(["docker", "run", "--memory", "2g", "--memory-swap", "4g", "i"])\n',
+              "launch": "#!/bin/sh\ndocker run -m 1g --memory-swap -1 img\n"}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.d = Path(self.tmp.name)
+        self.git("init", "-q", "-b", "main")
+        self.write({"edited.sh": "true\n", "keep.sh": "true\n", "gone.sh": self.BAD, "old name.sh": "echo\n" * 30,
+                    msf.ALLOW_FILE: "gone.sh * fixture allowed at its first path only\n",
+                    ".github/workflows/ci.yml": "uses: o/r/.github/workflows/memswap-floor.yml@x\n",
+                    ".github/workflows/other.yml": "on: push\n"})
+        self.commit("base")
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.d), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def write(self, files):
+        for rel, text in files.items():
+            (self.d / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.d / rel).write_text(text)
+
+    def commit(self, msg):
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", msg)
+
+    def pr(self, change, main=None):
+        """Commit change() on a branch, main's own files on main, and merge as GitHub does. -> the PR head sha."""
+        self.git("checkout", "-q", "-b", "pr")
+        change()
+        self.commit("pr")
+        head = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "main")
+        self.write(main or {})
+        self.commit("main moved")
+        self.git("merge", "-q", "--no-ff", "-m", "merge", "pr")
+        return head
+
+    def both(self, head):
+        """-> (whole-tree run, changed-files run)"""
+        return run_embedded(self.d), run_embedded(self.d, "--pr-head", head)
+
+    @staticmethod
+    def fails(r):
+        return sorted(l for l in r.stdout.splitlines() if l.startswith("FAIL "))
+
+    def test_five_faults_red_in_both_modes(self):
+        full, scoped = self.both(self.pr(lambda: self.write(self.FAULTS)))
+        self.assertEqual((full.returncode, scoped.returncode), (1, 1), scoped.stdout + scoped.stderr)
+        self.assertEqual(self.fails(full), self.fails(scoped))
+        for rel in self.FAULTS:
+            self.assertEqual(sum(l.startswith("FAIL %s:" % rel) for l in self.fails(scoped)), 1, rel)
+        self.assertIn("changed files only (5 changed paths)", scoped.stdout)
+        self.assertIn(": 5 files scanned", scoped.stdout)
+
+    def test_clean_pr_green_in_both_modes(self):
+        full, scoped = self.both(self.pr(lambda: self.write({"edited.sh": "docker run -m 1g --memory-swap 1g i\n"})))
+        self.assertEqual((full.returncode, scoped.returncode), (0, 0), scoped.stdout + scoped.stderr)
+        self.assertIn(": 1 files scanned, 0 FAIL, 0 WARN", scoped.stdout)  # the unused allowlist row is not called stale
+
+    def test_deletion_is_skipped(self):
+        full, scoped = self.both(self.pr(lambda: (self.d / "gone.sh").unlink()))
+        self.assertEqual((full.returncode, scoped.returncode), (0, 0), scoped.stdout + scoped.stderr)
+        self.assertIn("changed files only", scoped.stdout)
+        self.assertIn(": 0 files scanned", scoped.stdout)
+
+    def test_pure_rename_is_scanned_at_its_new_path(self):
+        # the allowlist row names the old path, so the unedited file becomes a finding
+        full, scoped = self.both(self.pr(lambda: self.git("mv", "gone.sh", "new name.sh")))
+        self.assertEqual((full.returncode, scoped.returncode), (1, 1), scoped.stdout + scoped.stderr)
+        self.assertEqual(self.fails(full), self.fails(scoped))
+        self.assertIn("FAIL new name.sh:1", scoped.stdout)
+
+    def test_pruned_dirs_symlinks_and_other_files_stay_unscanned(self):
+        def change():
+            self.write({"node_modules/x/a.sh": self.BAD, "notes.md": self.BAD})
+            (self.d / "link.sh").symlink_to("gone.sh")
+        full, scoped = self.both(self.pr(change))
+        self.assertEqual((full.returncode, scoped.returncode), (0, 0), scoped.stdout + scoped.stderr)
+
+    def test_directory_replaced_by_a_symlink_is_not_followed(self):  # Prism d7ae2585e3ad
+        self.write({"scripts/run.sh": "true\n", "vendor/run.sh": self.BAD})
+        self.commit("base 2")
+
+        def change():
+            shutil.rmtree(self.d / "scripts")
+            (self.d / "scripts").symlink_to("vendor")
+        full, scoped = self.both(self.pr(change))
+        self.assertEqual((full.returncode, scoped.returncode), (0, 0), scoped.stdout + scoped.stderr)
+        self.assertIn("changed files only", scoped.stdout)
+
+    def test_a_fault_main_brought_in_is_not_the_prs(self):
+        full, scoped = self.both(self.pr(lambda: self.write({"edited.sh": "false\n"}), {"keep.sh": self.BAD}))
+        self.assertEqual((full.returncode, scoped.returncode), (1, 0), scoped.stdout + scoped.stderr)
+
+    def test_edits_to_the_check_scan_the_whole_tree(self):
+        for rel, text, want in ((msf.ALLOW_FILE, "", "whole tree"),
+                                (".github/workflows/ci.yml", "uses: o/r/.github/workflows/memswap-floor.yml@y\n",
+                                 "whole tree"),
+                                (".github/workflows/other.yml", "on: pull_request\n", "changed files only")):
+            with self.subTest(rel):
+                self.setUp()
+                full, scoped = self.both(self.pr(lambda: self.write({rel: text})))
+                self.assertIn("memswap-floor: " + want, scoped.stdout)
+                if want == "whole tree":
+                    self.assertEqual((full.returncode, self.fails(full)), (scoped.returncode, self.fails(scoped)))
+
+    def test_unreadable_list_scans_the_whole_tree(self):
+        head = self.pr(lambda: self.write({"edited.sh": "false\n"}), {"keep.sh": self.BAD})
+        r = run_embedded(self.d, "--pr-head", "0" * 40)  # not this PR's merge commit
+        self.assertEqual((r.returncode, "whole tree" in r.stdout), (1, True), r.stdout)
+        r = run_embedded(self.d, "--pr-head", "")  # push, trains, a caller that did not opt in
+        self.assertEqual((r.returncode, "whole tree" in r.stdout), (1, True), r.stdout)
+        with tempfile.TemporaryDirectory() as out:
+            shallow = Path(out, "c")
+            subprocess.run(["git", "clone", "-q", "--depth", "1", "file://%s" % self.d, str(shallow)], check=True)
+            r = run_embedded(shallow, "--pr-head", head)
+            self.assertEqual((r.returncode, "whole tree" in r.stdout), (1, True), r.stdout)
+        shutil.rmtree(self.d / ".git")
+        r = run_embedded(self.d, "--pr-head", head)
+        self.assertEqual((r.returncode, "whole tree" in r.stdout), (1, True), r.stdout)
+
+    def test_empty_diff_scans_the_whole_tree(self):
+        self.assertIn("whole tree (the PR's diff is empty)", self.both(self.pr(lambda: None))[1].stdout)
+
+    def test_scan_root_below_the_repo_root(self):
+        head = self.pr(lambda: self.write({"sub dir/bad.sh": self.BAD, "outside.sh": self.BAD}))
+        full, scoped = run_embedded(self.d / "sub dir"), run_embedded(self.d / "sub dir", "--pr-head", head)
+        self.assertEqual((full.returncode, scoped.returncode), (1, 1), scoped.stdout + scoped.stderr)
+        self.assertEqual(self.fails(full), self.fails(scoped))
+
+    def test_the_workflow_asks_for_it_on_an_opted_in_pull_request_only(self):
+        wf = yaml.load(WF.read_text(), Loader=yaml.BaseLoader)
+        self.assertEqual(wf["on"]["workflow_call"]["inputs"]["changed-only"]["default"], "false")
+        steps = wf["jobs"]["memswap_floor"]["steps"]
+        gate = "inputs.changed-only && github.event_name == 'pull_request' && "
+        self.assertEqual(steps[0]["with"]["fetch-depth"], "${{ %s2 || 1 }}" % gate)
+        self.assertEqual(steps[1]["env"]["MS_PR_HEAD"], "${{ %sgithub.event.pull_request.head.sha || '' }}" % gate)
+        self.assertIn('--pr-head "$MS_PR_HEAD"', steps[1]["run"])
 
 
 if __name__ == "__main__":

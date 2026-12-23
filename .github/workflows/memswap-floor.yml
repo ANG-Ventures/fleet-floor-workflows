@@ -32,6 +32,10 @@ on:
         description: "Extra allowlist entries, one per line: `<path-glob> <check|*> <reason, >= 10 chars>`."
         type: string
         default: ""
+      changed-only:
+        description: "On pull_request, scan only the files the PR adds or changes. Set it only where another run scans the whole tree. Any other event, and a PR that edits the allowlist or a workflow calling this one, scans the whole tree."
+        type: boolean
+        default: false
       concurrency-suffix:
         description: "Disambiguator when one workflow calls this reusable workflow more than once."
         type: string
@@ -49,12 +53,15 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          fetch-depth: ${{ inputs.changed-only && github.event_name == 'pull_request' && 2 || 1 }}  # HEAD^1 = the base side
 
       - name: memswap floor
         env:
           MS_PATH: ${{ inputs.path }}
           MS_WINDOW: ${{ inputs.window }}
           MEMSWAP_FLOOR_ALLOW: ${{ inputs.allowlist }}
+          MS_PR_HEAD: ${{ inputs.changed-only && github.event_name == 'pull_request' && github.event.pull_request.head.sha || '' }}
         run: |
           set -euo pipefail
           cat > "$RUNNER_TEMP/memswap_floor.py" <<'PY'
@@ -80,6 +87,11 @@ jobs:
               <path-glob> <check|*> <reason, >= 10 chars>
           An entry with no reason FAILs (allowlist_bad); an entry that suppresses nothing WARNs (allowlist_stale).
 
+          --pr-head SHA (opt-in, `changed-only` in the workflow): on a pull_request merge commit, scan only the files the PR
+          adds or changes. The rule lives within one file, so a file the PR left alone cannot gain a finding. The whole tree is
+          scanned as before when the changed-file list cannot be read, or when the PR edits the allowlist or a workflow that
+          calls memswap-floor (see pr_files).
+
           Exit 1 on any FAIL. Stdlib only. Keep byte-identical with the copy embedded in
           .github/workflows/memswap-floor.yml (tests/test_memswap_floor.py enforces it).
           """
@@ -88,6 +100,7 @@ jobs:
           import io
           import os
           import re
+          import subprocess
           import sys
           import tokenize
 
@@ -331,10 +344,49 @@ jobs:
               return head.startswith(b"#!") and re.search(rb"sh|python|node|bun|deno", head.split(b"\n")[0]) is not None
 
 
-          def iter_files(root):
+          def pr_files(root, pr_head):
+              """-> (paths under root the PR adds or changes, why). (None, why) = scan the whole tree. HEAD must be the merge
+              commit GitHub built for this PR (second parent = the PR head), so HEAD^1..HEAD is the PR's own diff."""
+              def git(*args):
+                  return os.fsdecode(subprocess.run(("git", "-C", root) + args, check=True, stdout=subprocess.PIPE).stdout)
+              try:
+                  if git("rev-parse", "--verify", "HEAD^2").strip() != pr_head:
+                      return None, "HEAD is not the merge commit of the PR head"
+                  prefix = git("rev-parse", "--show-prefix").rstrip("\n")
+                  top = os.path.join(root, git("rev-parse", "--show-cdup").rstrip("\n"))
+                  # --no-renames: a renamed file is listed under its new path (allowlist globs match paths), its old one as deleted
+                  names = [n for n in git("diff", "--name-only", "--no-renames", "-z", "HEAD^1", "HEAD").split("\0") if n]
+              except (OSError, subprocess.CalledProcessError) as e:
+                  return None, "the PR's changed files cannot be read (%s)" % e
+              if not names:
+                  return None, "the PR's diff is empty"
+              for n in names:
+                  if n == prefix + ALLOW_FILE:
+                      return None, "the PR changes %s" % n
+                  if n.startswith(".github/workflows/") and os.path.isfile(os.path.join(top, n)):
+                      with open(os.path.join(top, n), encoding="utf-8", errors="replace") as f:
+                          if "memswap-floor" in f.read():
+                              return None, "the PR changes %s, which calls this check" % n
+              return [n[len(prefix):] for n in names if n.startswith(prefix)], "%d changed paths" % len(names)
+
+
+          def _walk(root):
               for dirpath, dirnames, filenames in os.walk(root):
                   dirnames[:] = sorted(d for d in dirnames if d not in PRUNE)
-                  for fn in sorted(filenames):
+                  yield dirpath, sorted(filenames)
+
+
+          def iter_files(root, only=None):
+              """only: relative paths to look at (deleted ones are skipped); None = the whole tree. Same file filters, and like
+              os.walk no symlinked directory is followed (a deleted path can still open through one)."""
+              real = os.path.realpath(root)
+              dirs = _walk(root) if only is None else [
+                  (os.path.join(root, os.path.dirname(r)), [os.path.basename(r)]) for r in sorted(only)
+                  if not PRUNE & set(r.split("/")[:-1]) and os.path.isfile(os.path.join(root, r))
+                  and os.path.realpath(os.path.join(root, os.path.dirname(r))) == os.path.normpath(
+                      os.path.join(real, os.path.dirname(r)))]
+              for dirpath, filenames in dirs:
+                  for fn in filenames:
                       p = os.path.join(dirpath, fn)
                       if os.path.islink(p) or not is_candidate(p, fn):
                           continue
@@ -377,8 +429,11 @@ jobs:
               ap.add_argument("--window", type=int, default=30)
               ap.add_argument("--allow-text", default=os.environ.get("MEMSWAP_FLOOR_ALLOW", ""))
               ap.add_argument("--github", action="store_true", help="emit ::error/::warning annotations")
+              ap.add_argument("--pr-head", default="", help="PR head sha: scan only the files the PR adds or changes")
               a = ap.parse_args(argv)
               root = os.path.abspath(a.root)
+              only, why = pr_files(root, a.pr_head) if a.pr_head else (None, "not asked for changed files only")
+              print("memswap-floor: %s (%s)" % ("whole tree" if only is None else "changed files only", why))
               entries, bad = [], []
               af = os.path.join(root, ALLOW_FILE)
               if os.path.islink(af):  # never read (and echo) a file outside the checkout through the allowlist
@@ -395,7 +450,7 @@ jobs:
               fails, warns, suppressed, scanned = [], [], 0, 0
               for msg in bad:
                   fails.append((ALLOW_FILE, 1, "allowlist_bad", msg))
-              for rel, p in iter_files(root):
+              for rel, p in iter_files(root, only):
                   scanned += 1
                   try:
                       with open(p, encoding="utf-8", errors="replace") as f:
@@ -410,7 +465,7 @@ jobs:
                           continue
                       fails.append((rel, ln, check, detail))
               for e in entries:
-                  if not e["used"]:
+                  if only is None and not e["used"]:  # a scoped run cannot tell an unused entry from an unscanned file
                       warns.append((ALLOW_FILE, 1, "allowlist_stale",
                                     "%s `%s %s` suppresses nothing: drop it" % (e["where"], e["glob"], e["check"])))
               for rel, ln, check, detail in fails:
@@ -429,4 +484,4 @@ jobs:
           if __name__ == "__main__":
               sys.exit(main())
           PY
-          python3 "$RUNNER_TEMP/memswap_floor.py" "$MS_PATH" --window "$MS_WINDOW" --github
+          python3 "$RUNNER_TEMP/memswap_floor.py" "$MS_PATH" --window "$MS_WINDOW" --pr-head "$MS_PR_HEAD" --github
