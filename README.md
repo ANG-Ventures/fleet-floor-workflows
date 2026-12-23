@@ -322,7 +322,10 @@ Python/JS list argv, f-strings) needs `--memory-swap X`; `mem_limit: X` (compose
 `memswap_limit: X`. `memswap_missing` = no swap cap, `memswap_unequal` = another value or `-1`. Sizes compare by
 value (`1g` == `1024m`), anything else by text with quotes and `${}` stripped, so one constant feeding both flags
 passes. `-m` counts only with a unit or a name holding `mem` (`curl -m 8`, `install -m 0750`, `python -m x` do not).
-Equal means no swap: the cap is a hard RAM cap and the kernel OOM-kills inside the container. Full-tree scan.
+Equal means no swap: the cap is a hard RAM cap and the kernel OOM-kills inside the container. Full-tree scan,
+unless the caller sets `changed-only: true`: then a pull_request run scans only the files the PR adds or changes (for a
+repo whose main runs scan the whole tree). A PR that edits the allowlist or a workflow calling this floor, and a run
+that cannot read the changed-file list, still scan the whole tree.
 Opt-outs: `.memswap-floor-allow` at the repo root, `<path-glob> <check|*> <reason>` per line (no reason = FAIL,
 unused entry = WARN). Scanner source: `scripts/memswap_floor.py`, embedded in the workflow byte-for-byte. Caller:
 the `memswap_floor` job in [`templates/floors.yml`](templates/floors.yml). Contract + red/green cases:
