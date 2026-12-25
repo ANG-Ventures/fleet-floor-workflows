@@ -22,8 +22,8 @@
 # bare repo, with a script that lives in this
 # file. The agent's instructions are factory/worker_prompt.md + factory/build_rules.md, read from
 # the workflow's own commit. Canaries without model spend: a contract line `factory-stub: marker` (column 0, outside
-# any code fence: factory/write_scope.py stub_line) commits one marker file, factory/canary/FAC-<n>.txt, which the
-# write scope must grant like any other path; `factory-stub: crash` ends with no result, `factory-stub: sleep <s>`
+# any code fence; the dispatcher reads it and sends it in `parsed`) commits one marker file,
+# factory/canary/FAC-<n>.txt, which the write scope must grant like any other path; `factory-stub: crash` ends with no result, `factory-stub: sleep <s>`
 # (capped at 900) sleeps, then marker.
 #
 # The crash cap: the poller counts the issue's spent attempts and sends the count (`charged`). The `run budget` step
@@ -53,6 +53,7 @@ on:  # no-paths-ok: dispatch-only, no push/pull_request trigger
       attempt: {description: "1-based attempt number", required: true, type: string}
       answer: {description: "an operator's answer to the previous run's question (untrusted text)", required: false, type: string, default: ""}
       charged: {description: "attempts of the run budget spent before this run, counted by the poller", required: true, type: string}
+      parsed: {description: "the contract as the poller parsed it: {repo, patterns, stub} in JSON", required: true, type: string}
 
 permissions:
   contents: write
@@ -264,6 +265,8 @@ jobs:
           fi
 
       # The agent's inputs, and the mode: a `factory-stub:` line in the contract picks a canary, none runs the agent.
+      # The job never parses the contract: `parsed` carries what the poller read in it (the stub line, the write scope),
+      # and its shape is checked here, before any work.
       # The contract and the answer are read from the event file, never step env: a runner prints a step's env in its
       # log preamble (a run showed the whole contract there).
       - name: agent inputs
@@ -282,17 +285,12 @@ jobs:
           open(d + "/contract.md", "w", encoding="utf-8", newline="").write(i["contract"])
           if i.get("answer"): open(d + "/answer.md", "w", encoding="utf-8", newline="").write(i["answer"])' \
             || { echo "::error::could not read the inputs"; exit 1; }
-          # the directive is read by the dispatcher's parser module (fence state included), from the workflow's commit
-          L="$RUNNER_TEMP/inputs-lib"; rm -rf "$L"; mkdir -p "$L/factory"
-          for f in __init__.py write_scope.py; do
-            "$FAC_GIT" --no-replace-objects show "$GITHUB_SHA:factory/$f" > "$L/factory/$f" 2>/dev/null \
-              || { echo "::error::could not read the contract parser"; exit 1; }
-          done
-          stub=$("$FAC_PYTHON3" -I -c 'import os, sys; sys.path.insert(0, os.environ["RUNNER_TEMP"] + "/inputs-lib")
-          from factory import write_scope
-          c = open(os.environ["RUNNER_TEMP"] + "/agent-in/contract.md", encoding="utf-8", newline="").read()
-          print(write_scope.stub_line(c) or "")') \
-            || { echo "::error::could not read the contract parser"; exit 1; }
+          stub=$("$FAC_PYTHON3" -I -c 'import json, os
+          p = json.loads(json.load(open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8"))["inputs"]["parsed"])
+          assert isinstance(p["patterns"], list) and all(isinstance(x, str) and x for x in p["patterns"])
+          assert p["stub"] is None or (isinstance(p["stub"], str) and p["stub"])
+          print(p["stub"] or "")' 2>/dev/null) \
+            || { echo "::error::no parsed contract, no work done"; exit 1; }
           case "$stub" in
             "") echo "mode=agent" >> "$GITHUB_OUTPUT" ;;
             "factory-stub: marker") echo "mode=marker" >> "$GITHUB_OUTPUT" ;;
@@ -411,8 +409,8 @@ jobs:
       - name: install the agent CLI (pinned)
         if: steps.inputs.outputs.mode == 'agent' && steps.stale.outputs.stale != 'true' && steps.budget.outputs.over != 'true'
         env:
-          CLAUDE_VERSION: "2.1.290"
-          CLAUDE_SHA256: "ea38ee1a1f946eea9bc6e97fb912dbe71fc379b25cc605d91b308afa1ca08be7"  # linux-x64
+          CLAUDE_VERSION: "2.1.354"
+          CLAUDE_SHA256: "90de4f327e39b750d9592f5c5254b398f43b5dbc6faa91dc688b7006966ed7e5"  # linux-x64
         run: |
           set -euo pipefail
           B="$RUNNER_TEMP/agent-bin"; rm -rf "$B"; mkdir -p "$B"
@@ -468,7 +466,7 @@ jobs:
             --scratch "$RUNNER_TEMP/agent-scratch" --pyenv "$RUNNER_TEMP/agent-py"
 
       # After the agent nothing it could write is trusted: git runs in a fresh bare repo with no global or system
-      # config, the scope is read from the workflow input in the event file (not the agent's copy of the contract,
+      # config, the scope is the poller's parsed input in the event file (not the agent's copy of the contract,
       # not step env), and this script lives in this file. A changed path outside `## Write scope`
       # makes the result blocked and nothing is pushed.
       - name: collect the commits, and the write scope (the job's check)
@@ -491,11 +489,11 @@ jobs:
           "$FAC_GIT" -C "$G" -c fetch.fsckObjects=true -c transfer.fsckObjects=true \
             fetch -q --no-tags "$SRC" "+HEAD:refs/heads/agent" >/dev/null 2>&1 \
             || { echo "::error::could not read the work tree's HEAD, or an object failed fsck (crash)"; exit 1; }
-          # the scope is read and matched by the dispatcher's own module (factory/write_scope.py), from the workflow's commit
+          # the granted patterns are matched by factory/write_scope.py, from the workflow's commit
           L="$RUNNER_TEMP/collect-lib"; rm -rf "$L"; mkdir -p "$L/factory"
           for f in __init__.py write_scope.py; do
             "$FAC_GIT" -C "$GITHUB_WORKSPACE" --no-replace-objects show "$GITHUB_SHA:factory/$f" > "$L/factory/$f" 2>/dev/null \
-              || { echo "::error::could not read the contract parser"; exit 1; }
+              || { echo "::error::could not read the scope matcher"; exit 1; }
           done
           "$FAC_PYTHON3" -I - <<'PY'
           import json, os, re, subprocess, sys
@@ -526,13 +524,8 @@ jobs:
               sys.exit(0)
           def shown(b):
               return b.decode("utf-8", "backslashreplace")
-          # a stub's marker commit is checked as the agent's are (it needs a grant too); a scope the dispatcher would
-          # refuse is refused here too, before anything else is read
-          ws = write_scope.parse(json.load(open(e["GITHUB_EVENT_PATH"], encoding="utf-8"))["inputs"]["contract"])
-          if ws.refusal:
-              refuse(f"The contract's ## Write scope cannot be read ({ws.refusal}); the line is: "
-                     f"{write_scope.shown(ws.line)!r}. May the contract be fixed so every line of the section is "
-                     "blank, the first-line Repo: line, or one `- <path>` entry?", "the write scope is refused")
+          # a stub's marker commit is checked as the agent's are (it needs a grant too)
+          pats = json.loads(json.load(open(e["GITHUB_EVENT_PATH"], encoding="utf-8"))["inputs"]["parsed"])["patterns"]
           # entry modes first, for every new commit: only a regular file (100644, 100755) or a deletion is
           # pushed; a symlink (120000), a gitlink (160000) or any other mode is out of scope whatever its name
           for c in git("rev-list", f"{e['START']}..{head}").stdout.decode().split():
@@ -549,7 +542,6 @@ jobs:
           raw, new = git("diff", "--name-only", "-z", "--no-renames", e["BASE"], head).stdout, b""
           for c in git("rev-list", f"{e['START']}..{head}").stdout.decode().split():
               new += b"\0" + git("diff-tree", "-r", "--no-commit-id", "--name-only", "-z", "--no-renames", c).stdout
-          pats = ws.patterns
           # paths stay lossless (surrogateescape): a malformed byte never equals a U+FFFD in the scope
           bad = None if merges else next(
               (p for p in (raw + new).decode("utf-8", "surrogateescape").split("\0")

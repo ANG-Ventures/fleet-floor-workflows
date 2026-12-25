@@ -61,8 +61,7 @@ to you: tests may listen there). A tool that needs anything else fails; work aro
   `.github/workflows/`, even a granted path or a change you revert later: the job's token cannot push it, so leave it
   out and say so (`blocked` when an AC needs it). A workflow change already on the branch when the job started does
   not block by this rule, but its path must still be in the write scope section like any other path.
-  The job reads the section as `factory/write_scope.py`
-  does: each line is blank, the first-line `Repo:` line, or one entry `- <path or glob>` (`* ` and `+ ` also mark
+  The section is read strictly: each line is blank, the first-line `Repo:` line, or one entry `- <path or glob>` (`* ` and `+ ` also mark
   one; backticks optional; a file is granted by its path, a directory by a trailing slash or `/**`; a backticked `**`
   is every path), optionally followed by one `(note)`. The job does not
   enforce the note; the reviewer does. Any other line in the section, or `<!--` anywhere, refuses the whole issue.
